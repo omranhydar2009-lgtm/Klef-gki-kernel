@@ -1,0 +1,231 @@
+name: Build LI9 Kernel (Kleaf)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: li9-kernel-kleaf-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Android 15 GKI 6.6.66 / KernelSU Next
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+
+      - name: Load LI9 build configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          source config/gki-android15-6.6.env
+          {
+            echo "ANDROID_VERSION=$ANDROID_VERSION"
+            echo "KERNEL_VERSION=$KERNEL_VERSION"
+            echo "ACK_RELEASE_MONTH=$ACK_RELEASE_MONTH"
+            echo "KERNEL_SUBLEVEL=$KERNEL_SUBLEVEL"
+            echo "KERNEL_COMMON_COMMIT=$KERNEL_COMMON_COMMIT"
+            echo "KSU_REPOSITORY=$KSU_REPOSITORY"
+            echo "KSU_REF=$KSU_REF"
+            echo "DEVICE=$DEVICE"
+            echo "ARCH=$ARCH"
+            echo "PAGE_SIZE=$PAGE_SIZE"
+            echo "KERNEL_LOCALVERSION=$KERNEL_LOCALVERSION"
+          } >> "$GITHUB_ENV"
+          echo "KPM and SUSFS remain disabled."
+
+      - name: Free runner disk space
+        uses: endersonmenezes/free-disk-space@v2
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_swap: false
+          remove_packages: "azure-cli google-cloud-cli microsoft-edge-stable google-chrome-stable firefox"
+          remove_packages_one_command: true
+
+      - name: Add swap
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 8
+
+      - name: Install repo launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y git curl python3 bc bison build-essential flex \
+            libssl-dev libelf-dev repo zip unzip rsync ccache
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Initialize and sync Android kernel manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/kernel"
+          cd "$GITHUB_WORKSPACE/kernel"
+          repo init -u https://android.googlesource.com/kernel/manifest \
+            -b "common-${ANDROID_VERSION}-${KERNEL_VERSION}-${ACK_RELEASE_MONTH}" \
+            --depth=1
+          repo sync -c -j"$(nproc)" --no-clone-bundle
+          test -d common
+          echo "Manifest sync complete."
+
+      - name: Pin and verify kernel common commit
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          git -C common fetch --depth=1 origin "$KERNEL_COMMON_COMMIT"
+          git -C common checkout --detach "$KERNEL_COMMON_COMMIT"
+          actual="$(git -C common rev-parse --short=9 HEAD)"
+          expected="$(printf '%s' "$KERNEL_COMMON_COMMIT" | cut -c1-9)"
+          if [ "$actual" != "$expected" ]; then
+            echo "Kernel commit mismatch: expected $expected, got $actual" >&2
+            exit 1
+          fi
+          version="$(awk '/^VERSION =/ {v=$3} /^PATCHLEVEL =/ {p=$3} /^SUBLEVEL =/ {s=$3} END {print v "." p "." s}' common/Makefile)"
+          echo "Kernel source reports version: $version"
+          test "$version" = "6.6.66"
+
+      - name: Integrate KernelSU Next
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "$KSU_REF" "$KSU_REPOSITORY" KernelSU-Next
+          echo "KernelSU Next checkout:"
+          git -C KernelSU-Next rev-parse HEAD
+          test -f KernelSU-Next/kernel/Kconfig
+          test -f KernelSU-Next/kernel/Makefile
+
+          drivers_dir="common/drivers"
+          test -d "$drivers_dir"
+          test ! -e "$drivers_dir/kernelsu"
+
+          relative_kernel="$(realpath --relative-to="$drivers_dir" "$PWD/KernelSU-Next/kernel")"
+          ln -s "$relative_kernel" "$drivers_dir/kernelsu"
+
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' "$drivers_dir/Makefile" || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$drivers_dir/Makefile"
+          grep -q 'source "drivers/kernelsu/Kconfig"' "$drivers_dir/Kconfig" || \
+            sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$drivers_dir/Kconfig"
+
+      - name: Create LI9 Kleaf config fragment
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          cat > common/li9_defconfig.fragment <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_MODULES=y
+          CONFIG_KPROBES=y
+          CONFIG_HAVE_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          CONFIG_KRETPROBES=y
+          CONFIG_KSU_KPROBES_HOOK=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          CONFIG_LOCALVERSION="-HaidarX@LI9"
+          # CONFIG_LOCALVERSION_AUTO is not set
+          EOF
+          echo "Created common/li9_defconfig.fragment"
+
+      - name: Build with Kleaf / Bazel
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          if [ ! -x tools/bazel ]; then
+            echo "Kleaf Bazel launcher not found in synced kernel tree." >&2
+            exit 1
+          fi
+          PAGE_SIZE_FLAGS=()
+          if [ "$PAGE_SIZE" = "16k" ]; then
+            PAGE_SIZE_FLAGS+=(--page_size=16k)
+          elif [ "$PAGE_SIZE" != "4k" ]; then
+            echo "Unsupported page size: $PAGE_SIZE" >&2
+            exit 1
+          fi
+          tools/bazel build \
+            --config=fast \
+            "${PAGE_SIZE_FLAGS[@]}" \
+            --defconfig_fragment=//common:li9_defconfig.fragment \
+            //common:kernel_aarch64
+
+      - name: Verify final kernel config and Image
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          image="bazel-bin/common/kernel_aarch64/Image"
+          config_file="bazel-bin/common/kernel_aarch64_config/out_dir/.config"
+          test -s "$image" || { echo "Kleaf Image missing: $image" >&2; exit 1; }
+          if [ ! -s "$config_file" ]; then
+            config_file="$(find bazel-bin/common -path '*/.config' -type f | head -n1)"
+          fi
+          test -n "$config_file" && test -s "$config_file"
+          grep -qx 'CONFIG_KSU=y' "$config_file"
+          grep -qx 'CONFIG_KPROBES=y' "$config_file"
+          grep -qx 'CONFIG_ARM64_4K_PAGES=y' "$config_file"
+          ! grep -qx 'CONFIG_KPM=y' "$config_file"
+          ! grep -qx 'CONFIG_KSU_SUSFS=y' "$config_file"
+          echo "Image size:"
+          ls -lh "$image"
+          echo "Kernel release config:"
+          grep '^CONFIG_LOCALVERSION=' "$config_file" || true
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp "$image" "$GITHUB_WORKSPACE/output/Image"
+          cp "$config_file" "$GITHUB_WORKSPACE/output/effective.config"
+
+      - name: Prepare AnyKernel3 package
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch gki-2.0 \
+            https://github.com/WildKernels/AnyKernel3.git "$GITHUB_WORKSPACE/AnyKernel3"
+          cp "$GITHUB_WORKSPACE/output/Image" "$GITHUB_WORKSPACE/AnyKernel3/Image"
+          (
+            cd "$GITHUB_WORKSPACE/AnyKernel3"
+            zip -qr9 "$GITHUB_WORKSPACE/output/AnyKernel3-LI9-KernelSU-Next.zip" .
+          )
+
+      - name: Save build metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > output/build-manifest.json <<EOF
+          {
+            "device": "HaidarX@LI9",
+            "arch": "arm64",
+            "page_size": "4k",
+            "kernel_source": "https://android.googlesource.com/kernel/common",
+            "kernel_commit": "$KERNEL_COMMON_COMMIT",
+            "kernel_version": "6.6.66",
+            "ksu_variant": "kernelsu-next",
+            "ksu_ref": "$KSU_REF",
+            "hook_mode": "kprobes",
+            "susfs_enabled": false,
+            "kpm_enabled": false,
+            "build_system": "Kleaf/Bazel"
+          }
+          EOF
+          sha256sum output/Image output/AnyKernel3-LI9-KernelSU-Next.zip > output/SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LI9-Kleaf-KernelSU-Next-6.6.66
+          path: output/*
+          if-no-files-found: error
+          retention-days: 14
